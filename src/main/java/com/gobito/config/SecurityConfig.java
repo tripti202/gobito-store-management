@@ -51,6 +51,17 @@ public class SecurityConfig {
             	        	    HttpMethod.POST,
             	        	    "/api/stores/*/products/*/inventory"
             	        	).hasRole("STORE_OWNER")
+            	        
+            	        .requestMatchers(HttpMethod.GET, "/api/catalogue").permitAll()
+            	        .requestMatchers(HttpMethod.POST, "/api/orders").hasRole("CUSTOMER")
+            	        .requestMatchers(
+            	        	    HttpMethod.GET,
+            	        	    "/api/orders/store/*/incoming"
+            	        	).hasRole("STORE_OWNER")
+            	        .requestMatchers(
+            	        	    HttpMethod.PATCH,
+            	        	    "/api/orders/store/*/*/accept"
+            	        	).hasRole("STORE_OWNER")
 
             	    .anyRequest().authenticated()
             	)

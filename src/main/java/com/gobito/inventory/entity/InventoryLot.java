@@ -48,9 +48,17 @@ public class InventoryLot {
     public Integer getAvailableQuantity() {
         return totalQuantity - reservedQuantity;
     }
+    @Column(nullable = false)
+    private boolean active = true;
 
     // Add getters and setters for all fields
+    public boolean isActive() {
+        return active;
+    }
 
+    public void setActive(boolean active) {
+        this.active = active;
+    }
 public Long getId() {
     return id;
 }

@@ -83,6 +83,45 @@ public ResponseEntity<InventoryLotResponse> updateInventoryLot(
 
     return ResponseEntity.ok(response);
 }
+//Deactivate an inventory lot
+@PatchMapping("/{lotId}/deactivate")
+public ResponseEntity<String> deactivateInventoryLot(
+     @PathVariable Long storeId,
+     @PathVariable Long productId,
+     @PathVariable Long lotId,
+     Authentication authentication) {
+
+ inventoryLotService.deactivateInventoryLot(
+         storeId,
+         productId,
+         lotId,
+         authentication.getName()
+ );
+
+ return ResponseEntity.ok(
+         "Inventory lot deactivated successfully"
+ );
+}
+
+//Reactivate an inventory lot
+@PatchMapping("/{lotId}/activate")
+public ResponseEntity<String> activateInventoryLot(
+     @PathVariable Long storeId,
+     @PathVariable Long productId,
+     @PathVariable Long lotId,
+     Authentication authentication) {
+
+ inventoryLotService.activateInventoryLot(
+         storeId,
+         productId,
+         lotId,
+         authentication.getName()
+ );
+
+ return ResponseEntity.ok(
+         "Inventory lot activated successfully"
+ );
+}
 
 }
 

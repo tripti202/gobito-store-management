@@ -255,6 +255,7 @@ private InventoryLotResponse mapToResponse(InventoryLot lot) {
             lot.getCreatedAt()
     );
 }
+
 @Transactional(readOnly = true)
 public List<CustomerCatalogueResponse> getCustomerCatalogue() {
 
@@ -287,6 +288,127 @@ public List<CustomerCatalogueResponse> getCustomerCatalogue() {
                 );
             })
             .toList();
+}
+//Deactivate an inventory lot
+@Transactional
+public void deactivateInventoryLot(
+     Long storeId,
+     Long productId,
+     Long lotId,
+     String ownerEmail) {
+
+ User owner = userRepository.findByEmail(ownerEmail)
+         .orElseThrow(() ->
+                 new ResponseStatusException(
+                         HttpStatus.NOT_FOUND, "User not found"));
+
+ if (owner.getRole() != Role.STORE_OWNER) {
+     throw new AccessDeniedException(
+             "Only store owners can deactivate inventory");
+ }
+
+ Store store = storeRepository.findById(storeId)
+         .orElseThrow(() ->
+                 new ResponseStatusException(
+                         HttpStatus.NOT_FOUND, "Store not found"));
+
+ if (!store.getOwner().getId().equals(owner.getId())) {
+     throw new AccessDeniedException(
+             "You cannot deactivate another owner's inventory");
+ }
+
+ Product product = productRepository
+         .findByIdAndStoreId(productId, storeId)
+         .orElseThrow(() ->
+                 new ResponseStatusException(
+                         HttpStatus.NOT_FOUND,
+                         "Product not found in this store"));
+
+ InventoryLot lot = inventoryLotRepository
+         .findByIdAndProductId(lotId, productId)
+         .orElseThrow(() ->
+                 new ResponseStatusException(
+                         HttpStatus.NOT_FOUND, "Inventory lot not found"));
+
+ if (!lot.isActive()) {
+     throw new ResponseStatusException(
+             HttpStatus.BAD_REQUEST,
+             "Inventory lot is already inactive");
+ }
+
+ lot.setActive(false);
+
+ inventoryLotRepository.save(lot);
+}
+//Reactivate an inventory lot
+@Transactional
+public void activateInventoryLot(
+     Long storeId,
+     Long productId,
+     Long lotId,
+     String ownerEmail) {
+
+ User owner = userRepository.findByEmail(ownerEmail)
+         .orElseThrow(() ->
+                 new ResponseStatusException(
+                         HttpStatus.NOT_FOUND, "User not found"));
+
+ if (owner.getRole() != Role.STORE_OWNER) {
+     throw new AccessDeniedException(
+             "Only store owners can activate inventory");
+ }
+
+ Store store = storeRepository.findById(storeId)
+         .orElseThrow(() ->
+                 new ResponseStatusException(
+                         HttpStatus.NOT_FOUND, "Store not found"));
+
+ if (!store.getOwner().getId().equals(owner.getId())) {
+     throw new AccessDeniedException(
+             "You cannot activate another owner's inventory");
+ }
+
+ Product product = productRepository
+         .findByIdAndStoreId(productId, storeId)
+         .orElseThrow(() ->
+                 new ResponseStatusException(
+                         HttpStatus.NOT_FOUND,
+                         "Product not found in this store"));
+
+ if (!product.isActive()) {
+     throw new ResponseStatusException(
+             HttpStatus.BAD_REQUEST,
+             "Cannot activate inventory of an inactive product");
+ }
+
+ InventoryLot lot = inventoryLotRepository
+         .findByIdAndProductId(lotId, productId)
+         .orElseThrow(() ->
+                 new ResponseStatusException(
+                         HttpStatus.NOT_FOUND, "Inventory lot not found"));
+
+ if (lot.isActive()) {
+     throw new ResponseStatusException(
+             HttpStatus.BAD_REQUEST,
+             "Inventory lot is already active");
+ }
+
+ if (!lot.getExpiryDate().isAfter(LocalDate.now())
+         && !lot.getExpiryDate().isEqual(LocalDate.now())) {
+     throw new ResponseStatusException(
+             HttpStatus.BAD_REQUEST,
+             "Cannot activate an expired inventory lot");
+ }
+
+ if (lot.getAvailableQuantity() <= 0) {
+     throw new ResponseStatusException(
+             HttpStatus.BAD_REQUEST,
+             "Cannot activate an inventory lot with no available stock");
+ }
+
+ lot.setActive(true);
+
+ inventoryLotRepository.save(lot);
 }
 
 }
