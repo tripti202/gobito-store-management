@@ -15,6 +15,7 @@ import com.gobito.store.entity.StoreStatus;
 import com.gobito.user.entity.User;
 import com.gobito.user.entity.Role;
 import com.gobito.inventory.entity.InventoryLot;
+import com.gobito.order.repository.IdempotencyRecordRepository;
 
 import java.time.LocalDate;
 
@@ -26,17 +27,36 @@ import java.util.List;
 import com.gobito.order.dto.OrderItemRequest;
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
+import java.util.Comparator;
+import java.util.stream.Collectors;
 
 import com.gobito.order.entity.Order;
 import com.gobito.order.entity.OrderItem;
 import com.gobito.order.entity.OrderStatus;
 
+import com.gobito.order.repository.OrderStatusHistoryRepository;
+import com.gobito.order.entity.OrderStatusHistory;
+
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.ArrayList;
 
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
+import com.gobito.order.entity.IdempotencyRecord;
+
 import com.gobito.order.dto.OrderResponse;
 import com.gobito.order.dto.OrderItemResponse;
+
+import java.util.List;
+import com.gobito.order.dto.OrderStatusHistoryResponse;
+import com.gobito.order.entity.OrderStatusHistory;
+
+
 
 @Service
 public class OrderService {
@@ -45,6 +65,8 @@ public class OrderService {
     private final InventoryLotRepository inventoryLotRepository;
     private final StoreRepository storeRepository;
     private final UserRepository userRepository;
+    private final OrderStatusHistoryRepository orderStatusHistoryRepository;
+    private final IdempotencyRecordRepository idempotencyRecordRepository;
     
     
 
@@ -52,12 +74,16 @@ public class OrderService {
             OrderRepository orderRepository,
             InventoryLotRepository inventoryLotRepository,
             StoreRepository storeRepository,
-            UserRepository userRepository) {
+            UserRepository userRepository,
+            OrderStatusHistoryRepository orderStatusHistoryRepository,
+            IdempotencyRecordRepository idempotencyRecordRepository) {
 
         this.orderRepository = orderRepository;
         this.inventoryLotRepository = inventoryLotRepository;
         this.storeRepository = storeRepository;
         this.userRepository = userRepository;
+        this.orderStatusHistoryRepository= orderStatusHistoryRepository;
+        this.idempotencyRecordRepository = idempotencyRecordRepository;
     }
     
     private User getCustomer(String email) {
@@ -229,19 +255,73 @@ public class OrderService {
 
         return total;
     }
+  
     @Transactional
     public OrderResponse placeOrder(
             PlaceOrderRequest request,
-            String customerEmail) {
+            String customerEmail,
+            String idempotencyKey) {
 
-        User customer = getCustomer(customerEmail);
+        // 1. Validate idempotency key
+        if (idempotencyKey == null
+                || idempotencyKey.isBlank()
+                || idempotencyKey.length() > 100) {
 
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "Invalid Idempotency-Key"
+            );
+        }
+
+        // 2. Identify customer from JWT
+        User customer = userRepository.findByEmailForUpdate(customerEmail)
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.NOT_FOUND,
+                        "Customer not found"
+                ));
+
+        if (customer.getRole() != Role.CUSTOMER) {
+            throw new ResponseStatusException(
+                    HttpStatus.FORBIDDEN,
+                    "Only customers can place orders"
+            );
+        }
+
+        // 3. Check whether this request was already processed
+        String requestHash = generateRequestHash(request);
+        var existingRecord =
+                idempotencyRecordRepository
+                        .findByIdempotencyKeyAndCustomerId(
+                                idempotencyKey,
+                                customer.getId()
+                        );
+
+        if (existingRecord.isPresent()) {
+
+            IdempotencyRecord record = existingRecord.get();
+
+            if (record.getRequestHash() == null
+                    || !record.getRequestHash().equals(requestHash)) {
+
+                throw new ResponseStatusException(
+                        HttpStatus.CONFLICT,
+                        "Idempotency key already used with a different request"
+                );
+            }
+
+            return mapToOrderResponse(record.getOrder());
+        }
+
+        // 4. Validate store
         Store store = getActiveStore(request.getStoreId());
 
+        // 5. Validate fulfillment details
         validateFulfillment(request);
 
+        // 6. Validate order items
         validateOrderItems(request.getItems());
 
+        // 7. Create order
         Order order = new Order();
 
         order.setCustomer(customer);
@@ -249,21 +329,41 @@ public class OrderService {
         order.setStatus(OrderStatus.PENDING_STORE_CONFIRMATION);
         order.setFulfillmentType(request.getFulfillmentType());
         order.setCustomerDeadline(request.getCustomerDeadline());
-
-        if (request.getFulfillmentType() == FulfillmentType.HOME_DELIVERY) {
-            order.setDeliveryAddress(request.getDeliveryAddress().trim());
-        }
-
+        order.setDeliveryAddress(request.getDeliveryAddress());
         order.setDeliveryFee(BigDecimal.ZERO);
 
-        BigDecimal itemsTotal = reserveStockAndCreateItems(
-                order,
-                request.getItems());
+        // 8. Reserve stock and create order items
+        BigDecimal itemsTotal =
+                reserveStockAndCreateItems(order, request.getItems());
 
-        order.setTotalAmount(itemsTotal.add(order.getDeliveryFee()));
+        // 9. Calculate final amount
+        BigDecimal totalAmount =
+                itemsTotal.add(order.getDeliveryFee());
 
+        order.setTotalAmount(totalAmount);
+
+        // 10. Save order first
         Order savedOrder = orderRepository.save(order);
 
+        // 11. Record initial status history
+        recordStatusChange(
+                savedOrder,
+                OrderStatus.PENDING_STORE_CONFIRMATION,
+                customerEmail
+        );
+
+        // 12. Save idempotency record
+        
+        IdempotencyRecord record = new IdempotencyRecord();
+
+        record.setIdempotencyKey(idempotencyKey);
+        record.setCustomer(customer);
+        record.setRequestHash(requestHash);
+        record.setOrder(savedOrder);
+
+        idempotencyRecordRepository.save(record);
+
+        // 13. Return response
         return mapToOrderResponse(savedOrder);
     }
     private OrderResponse mapToOrderResponse(Order order) {
@@ -380,8 +480,10 @@ public class OrderService {
             Long orderId,
             String ownerEmail) {
 
+        // 1. Verify store ownership
         getStoreForOwner(storeId, ownerEmail);
 
+        // 2. Find order
         Order order = orderRepository.findByIdAndStoreId(
                 orderId,
                 storeId
@@ -390,17 +492,423 @@ public class OrderService {
                 "Order not found for this store"
         ));
 
-        if (order.getStatus() != OrderStatus.PENDING_STORE_CONFIRMATION) {
+        // 3. Atomically update status
+        int updatedRows = orderRepository.updateStatusIfCurrent(
+                orderId,
+                storeId,
+                OrderStatus.PENDING_STORE_CONFIRMATION,
+                OrderStatus.CONFIRMED
+        );
+
+        // 4. Check whether this request won
+        if (updatedRows == 0) {
             throw new ResponseStatusException(
-                    HttpStatus.BAD_REQUEST,
-                    "Only pending orders can be accepted"
+                    HttpStatus.CONFLICT,
+                    "Order has already been processed"
             );
         }
 
-        order.setStatus(OrderStatus.CONFIRMED);
+        // 5. Record history
+        recordStatusChange(
+                order,
+                OrderStatus.CONFIRMED,
+                ownerEmail
+        );
+
+       
+        return getOrderByIdForStore(orderId, storeId);
+    }
+    @Transactional
+    public OrderResponse rejectOrder(
+            Long storeId,
+            Long orderId,
+            String ownerEmail) {
+
+        // 1. Verify store ownership
+        getStoreForOwner(storeId, ownerEmail);
+
+        // 2. Find order
+        Order order = orderRepository.findByIdAndStoreId(
+                orderId,
+                storeId
+        ).orElseThrow(() -> new ResponseStatusException(
+                HttpStatus.NOT_FOUND,
+                "Order not found for this store"
+        ));
+
+        // 3. Atomically change PENDING to REJECTED
+        int updatedRows = orderRepository.updateStatusIfCurrent(
+                orderId,
+                storeId,
+                OrderStatus.PENDING_STORE_CONFIRMATION,
+                OrderStatus.REJECTED
+        );
+
+        if (updatedRows == 0) {
+            throw new ResponseStatusException(
+                    HttpStatus.CONFLICT,
+                    "Order has already been processed"
+            );
+        }
+
+        // 4. Release reserved inventory
+        for (OrderItem item : order.getItems()) {
+
+            int releasedRows = inventoryLotRepository.releaseStock(
+                    item.getInventoryLot().getId(),
+                    item.getQuantity()
+            );
+
+            if (releasedRows == 0) {
+                throw new ResponseStatusException(
+                        HttpStatus.CONFLICT,
+                        "Unable to release reserved inventory"
+                );
+            }
+        }
+
+        // 5. Record history
+        recordStatusChange(
+                order,
+                OrderStatus.REJECTED,
+                ownerEmail
+        );
+
+        return getOrderByIdForStore(orderId, storeId);
+    }   
+    @Transactional
+    public OrderResponse scheduleOrder(
+            Long storeId,
+            Long orderId,
+            String ownerEmail,
+            LocalDate scheduledDate) {
+
+        // 1. Verify store ownership
+        getStoreForOwner(storeId, ownerEmail);
+
+        // 2. Find order
+        Order order = orderRepository.findByIdAndStoreId(
+                orderId,
+                storeId
+        ).orElseThrow(() -> new ResponseStatusException(
+                HttpStatus.NOT_FOUND,
+                "Order not found for this store"
+        ));
+
+        // 3. Only confirmed orders can be scheduled
+        if (order.getStatus() != OrderStatus.CONFIRMED) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "Only confirmed orders can be scheduled"
+            );
+        }
+
+        // 4. Validate scheduled date
+        if (scheduledDate == null ||
+                scheduledDate.isBefore(LocalDate.now())) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "Scheduled date cannot be in the past"
+            );
+        }
+
+        // 5. Check customer deadline
+        if (scheduledDate.isAfter(order.getCustomerDeadline())) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "Scheduled date cannot exceed customer deadline"
+            );
+        }
+
+        // 6. Check inventory expiry dates
+        for (OrderItem item : order.getItems()) {
+
+            LocalDate expiryDate = item.getInventoryLot().getExpiryDate();
+
+            if (scheduledDate.isAfter(expiryDate)) {
+                throw new ResponseStatusException(
+                        HttpStatus.BAD_REQUEST,
+                        "Scheduled date cannot exceed inventory expiry date"
+                );
+            }
+        }
+
+        // 7. Update order
+        order.setScheduledDate(scheduledDate);
+        order.setStatus(OrderStatus.SCHEDULED);
+        recordStatusChange(
+        	    order,
+        	    OrderStatus.SCHEDULED,
+        	    ownerEmail
+        	);
 
         Order savedOrder = orderRepository.save(order);
 
         return mapToOrderResponse(savedOrder);
     }
+    @Transactional
+    public OrderResponse startFulfillment(
+            Long storeId,
+            Long orderId,
+            String ownerEmail) {
+
+        // 1. Verify store ownership
+        getStoreForOwner(storeId, ownerEmail);
+
+        // 2. Find order
+        Order order = orderRepository.findByIdAndStoreId(
+                orderId,
+                storeId
+        ).orElseThrow(() -> new ResponseStatusException(
+                HttpStatus.NOT_FOUND,
+                "Order not found for this store"
+        ));
+
+        // 3. Only scheduled orders can move forward
+        if (order.getStatus() != OrderStatus.SCHEDULED) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "Only scheduled orders can start fulfillment"
+            );
+        }
+
+        // 4. Update status based on fulfillment type
+        if (order.getFulfillmentType() == FulfillmentType.PICKUP) {
+
+            order.setStatus(OrderStatus.READY_FOR_PICKUP);
+
+        } else if (order.getFulfillmentType() == FulfillmentType.HOME_DELIVERY) {
+
+            order.setStatus(OrderStatus.OUT_FOR_DELIVERY);
+
+        }
+
+        recordStatusChange(
+        	    order,
+        	    order.getStatus(),
+        	    ownerEmail
+        	);
+        Order savedOrder = orderRepository.save(order);
+
+        return mapToOrderResponse(savedOrder);
+    }
+
+@Transactional
+public OrderResponse completeOrder(
+        Long storeId,
+        Long orderId,
+        String ownerEmail) {
+
+    // 1. Verify store ownership
+    getStoreForOwner(storeId, ownerEmail);
+
+    // 2. Find order
+    Order order = orderRepository.findByIdAndStoreId(
+            orderId,
+            storeId
+    ).orElseThrow(() -> new ResponseStatusException(
+            HttpStatus.NOT_FOUND,
+            "Order not found for this store"
+    ));
+
+    // 3. Validate current status
+    boolean canComplete =
+            (order.getFulfillmentType() == FulfillmentType.PICKUP
+                    && order.getStatus() == OrderStatus.READY_FOR_PICKUP)
+            ||
+            (order.getFulfillmentType() == FulfillmentType.HOME_DELIVERY
+                    && order.getStatus() == OrderStatus.OUT_FOR_DELIVERY);
+
+    if (!canComplete) {
+        throw new ResponseStatusException(
+                HttpStatus.BAD_REQUEST,
+                "Order is not ready to be completed"
+        );
+    }
+
+    // 4. Consume reserved inventory
+    for (OrderItem item : order.getItems()) {
+
+        int updatedRows = inventoryLotRepository.consumeReservedStock(
+                item.getInventoryLot().getId(),
+                item.getQuantity()
+        );
+
+        if (updatedRows == 0) {
+            throw new ResponseStatusException(
+                    HttpStatus.CONFLICT,
+                    "Unable to consume reserved inventory for lot "
+                            + item.getInventoryLot().getId()
+            );
+        }
+    }
+
+    // 5. Update order status
+    order.setStatus(OrderStatus.DELIVERED);
+
+    // 6. Record status history
+    recordStatusChange(
+            order,
+            OrderStatus.DELIVERED,
+            ownerEmail
+    );
+
+    // 7. Save order
+    Order savedOrder = orderRepository.save(order);
+
+    return mapToOrderResponse(savedOrder);
+}
+
+    
+    @Transactional
+    public OrderResponse cancelOrder(
+            Long orderId,
+            String customerEmail) {
+
+        // 1. Verify customer
+        User customer = getCustomer(customerEmail);
+
+        // 2. Find customer's order
+        Order order = orderRepository.findByIdAndCustomerId(
+                orderId,
+                customer.getId()
+        ).orElseThrow(() -> new ResponseStatusException(
+                HttpStatus.NOT_FOUND,
+                "Order not found"
+        ));
+
+        // 3. Allow cancellation only for pending or confirmed orders
+        if (order.getStatus() != OrderStatus.PENDING_STORE_CONFIRMATION
+                && order.getStatus() != OrderStatus.CONFIRMED) {
+
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "This order cannot be cancelled"
+            );
+        }
+
+        // 4. Release reserved stock
+        for (OrderItem item : order.getItems()) {
+
+            int updatedRows = inventoryLotRepository.releaseStock(
+                    item.getInventoryLot().getId(),
+                    item.getQuantity()
+            );
+
+            if (updatedRows == 0) {
+                throw new ResponseStatusException(
+                        HttpStatus.CONFLICT,
+                        "Could not release stock for inventory lot: "
+                                + item.getInventoryLot().getId()
+                );
+            }
+        }
+
+        // 5. Update order status
+        order.setStatus(OrderStatus.CANCELLED);
+        recordStatusChange(
+        	    order,
+        	    OrderStatus.CANCELLED,
+        	    customerEmail
+        	);
+
+        Order savedOrder = orderRepository.save(order);
+
+        return mapToOrderResponse(savedOrder);
+    }
+
+private void recordStatusChange(Order order, OrderStatus status, String changedBy) {
+
+    OrderStatusHistory history = new OrderStatusHistory();
+
+    history.setOrder(order);
+    history.setStatus(status);
+    history.setChangedBy(changedBy);
+
+    orderStatusHistoryRepository.save(history);
+}
+
+@Transactional(readOnly = true)
+public List<OrderStatusHistoryResponse> getOrderStatusHistory(
+        Long orderId,
+        String customerEmail) {
+
+    // Verify customer
+    User customer = getCustomer(customerEmail);
+
+    // Verify order belongs to this customer
+    Order order = orderRepository
+            .findByIdAndCustomerId(orderId, customer.getId())
+            .orElseThrow(() -> new ResponseStatusException(
+                    HttpStatus.NOT_FOUND,
+                    "Order not found"
+            ));
+
+    // Fetch history in chronological order
+    List<OrderStatusHistory> historyList =
+            orderStatusHistoryRepository
+                    .findByOrderIdOrderByChangedAtAsc(order.getId());
+
+    // Convert entity to DTO
+    return historyList.stream()
+            .map(history -> new OrderStatusHistoryResponse(
+                    history.getStatus(),
+                    history.getChangedBy(),
+                    history.getChangedAt()
+            ))
+            .toList();
+}
+private OrderResponse getOrderByIdForStore(
+        Long orderId,
+        Long storeId) {
+
+    Order updatedOrder = orderRepository.findByIdAndStoreId(
+            orderId,
+            storeId
+    ).orElseThrow(() -> new ResponseStatusException(
+            HttpStatus.NOT_FOUND,
+            "Order not found for this store"
+    ));
+
+    return mapToOrderResponse(updatedOrder);
+}
+private String generateRequestHash(PlaceOrderRequest request) {
+
+    String itemsData = request.getItems()
+            .stream()
+            .sorted(Comparator.comparing(
+                    OrderItemRequest::getInventoryLotId
+            ))
+            .map(item ->
+                    item.getInventoryLotId() + ":" + item.getQuantity()
+            )
+            .collect(Collectors.joining(","));
+
+    String requestData =
+            request.getStoreId() + "|" +
+            request.getFulfillmentType() + "|" +
+            request.getCustomerDeadline() + "|" +
+            (request.getDeliveryAddress() == null
+                    ? ""
+                    : request.getDeliveryAddress().trim()) + "|" +
+            itemsData;
+
+    try {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+
+        byte[] hash = digest.digest(
+                requestData.getBytes(StandardCharsets.UTF_8)
+        );
+
+        return HexFormat.of().formatHex(hash);
+
+    } catch (NoSuchAlgorithmException e) {
+        throw new IllegalStateException(
+                "Unable to generate request fingerprint", e
+        );
+    }
+}
+
+
+
 }

@@ -10,7 +10,7 @@ import com.gobito.user.entity.User;
 
 import java.util.ArrayList;
 import java.util.List;
-
+import jakarta.persistence.Version;
 import jakarta.persistence.*;
 
 @Entity
@@ -59,6 +59,8 @@ public class Order {
     	    cascade = CascadeType.ALL
     	)
     	private List<OrderItem> items = new ArrayList<>();
+    @Version
+    private Long version;
 
     public Order() {
     }

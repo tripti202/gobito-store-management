@@ -62,6 +62,26 @@ public class SecurityConfig {
             	        	    HttpMethod.PATCH,
             	        	    "/api/orders/store/*/*/accept"
             	        	).hasRole("STORE_OWNER")
+            	        .requestMatchers(
+            	        	    HttpMethod.PATCH,
+            	        	    "/api/orders/store/*/*/reject"
+            	        	).hasRole("STORE_OWNER")
+            	        .requestMatchers(
+            	        	    HttpMethod.PATCH,
+            	        	    "/api/orders/store/*/*/schedule"
+            	        	).hasRole("STORE_OWNER")
+            	        .requestMatchers(
+            	        	    HttpMethod.PATCH,
+            	        	    "/api/orders/store/*/*/start-fulfillment"
+            	        	).hasRole("STORE_OWNER")
+            	        .requestMatchers(
+            	        	    HttpMethod.PATCH,
+            	        	    "/api/orders/store/*/*/complete"
+            	        	).hasRole("STORE_OWNER")
+            	        .requestMatchers(
+            	        	    HttpMethod.PATCH,
+            	        	    "/api/orders/*/cancel"
+            	        	).hasRole("CUSTOMER")
 
             	    .anyRequest().authenticated()
             	)

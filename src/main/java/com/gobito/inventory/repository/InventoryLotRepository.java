@@ -67,4 +67,19 @@ public interface InventoryLotRepository
             @Param("lotId") Long lotId,
             @Param("quantity") Integer quantity
     );
+
+@Modifying
+@Query("""
+    UPDATE InventoryLot lot
+    SET lot.totalQuantity = lot.totalQuantity - :quantity,
+        lot.reservedQuantity = lot.reservedQuantity - :quantity
+    WHERE lot.id = :lotId
+      AND lot.totalQuantity >= :quantity
+      AND lot.reservedQuantity >= :quantity
+    """)
+int consumeReservedStock(
+        @Param("lotId") Long lotId,
+        @Param("quantity") Integer quantity
+);
+
 }

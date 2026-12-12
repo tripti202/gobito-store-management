@@ -13,12 +13,18 @@ import org.springframework.web.bind.annotation.RestController;
 import com.gobito.order.dto.OrderResponse;
 import com.gobito.order.dto.PlaceOrderRequest;
 import com.gobito.order.service.OrderService;
+import org.springframework.web.bind.annotation.PatchMapping;
+import com.gobito.order.dto.ScheduleOrderRequest;
 
 import java.util.List;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+
+import java.util.List;
+import com.gobito.order.dto.OrderStatusHistoryResponse;
+import org.springframework.web.bind.annotation.RequestHeader;
 
 import jakarta.validation.Valid;
 
@@ -32,19 +38,7 @@ public class OrderController {
         this.orderService = orderService;
     }
 
-    @PostMapping
-    public ResponseEntity<OrderResponse> placeOrder(
-            @Valid @RequestBody PlaceOrderRequest request,
-            Authentication authentication) {
-
-        OrderResponse response = orderService.placeOrder(
-                request,
-                authentication.getName());
-
-        return ResponseEntity
-                .status(HttpStatus.CREATED)
-                .body(response);
-    }
+    
     @GetMapping("/my-orders")
     public ResponseEntity<List<OrderResponse>> getMyOrders(
             Authentication authentication) {
@@ -92,5 +86,104 @@ public class OrderController {
 
         return ResponseEntity.ok(response);
     }
+    @PatchMapping("/store/{storeId}/{orderId}/reject")
+    public ResponseEntity<OrderResponse> rejectOrder(
+            @PathVariable Long storeId,
+            @PathVariable Long orderId,
+            Authentication authentication) {
+
+        OrderResponse response = orderService.rejectOrder(
+                storeId,
+                orderId,
+                authentication.getName()
+        );
+
+        return ResponseEntity.ok(response);
+    }
     
+    @PatchMapping("/store/{storeId}/{orderId}/schedule")
+    public ResponseEntity<OrderResponse> scheduleOrder(
+            @PathVariable Long storeId,
+            @PathVariable Long orderId,
+            @Valid @RequestBody ScheduleOrderRequest request,
+            Authentication authentication) {
+
+        OrderResponse response = orderService.scheduleOrder(
+                storeId,
+                orderId,
+                authentication.getName(),
+                request.getScheduledDate()
+        );
+
+        return ResponseEntity.ok(response);
+    }
+    @PatchMapping("/store/{storeId}/{orderId}/start-fulfillment")
+    public ResponseEntity<OrderResponse> startFulfillment(
+            @PathVariable Long storeId,
+            @PathVariable Long orderId,
+            Authentication authentication) {
+
+        OrderResponse response = orderService.startFulfillment(
+                storeId,
+                orderId,
+                authentication.getName()
+        );
+
+        return ResponseEntity.ok(response);
+    }
+    @PatchMapping("/store/{storeId}/{orderId}/complete")
+    public ResponseEntity<OrderResponse> completeOrder(
+            @PathVariable Long storeId,
+            @PathVariable Long orderId,
+            Authentication authentication) {
+
+        OrderResponse response = orderService.completeOrder(
+                storeId,
+                orderId,
+                authentication.getName()
+        );
+
+        return ResponseEntity.ok(response);
+    }
+    @PatchMapping("/{orderId}/cancel")
+    public ResponseEntity<OrderResponse> cancelOrder(
+            @PathVariable Long orderId,
+            Authentication authentication) {
+
+        OrderResponse response = orderService.cancelOrder(
+                orderId,
+                authentication.getName()
+        );
+
+        return ResponseEntity.ok(response);
+    }
+
+@GetMapping("/{orderId}/history")
+public ResponseEntity<List<OrderStatusHistoryResponse>> getOrderStatusHistory(
+        @PathVariable Long orderId,
+        Authentication authentication) {
+
+    List<OrderStatusHistoryResponse> history =
+            orderService.getOrderStatusHistory(
+                    orderId,
+                    authentication.getName()
+            );
+
+    return ResponseEntity.ok(history);
+}
+@PostMapping
+public ResponseEntity<OrderResponse> placeOrder(
+        @Valid @RequestBody PlaceOrderRequest request,
+        @RequestHeader("Idempotency-Key") String idempotencyKey,
+        Authentication authentication) {
+
+    OrderResponse response = orderService.placeOrder(
+            request,
+            authentication.getName(),
+            idempotencyKey
+    );
+
+    return ResponseEntity.ok(response);
+}
+
 }
